@@ -132,11 +132,16 @@ impl Fetcher {
         let proxy_hosts = Arc::new(collect_proxy_hosts());
         let has_proxy = !proxy_hosts.is_empty();
         let build = |allow_private: bool| -> Result<Client, String> {
+            let (connect_secs, read_secs, total_secs) = if allow_private {
+                (5, 55, 60)
+            } else {
+                (8, 15, 25)
+            };
             Client::builder()
                 .user_agent(USER_AGENT)
-                .timeout(Duration::from_secs(15))
-                .connect_timeout(Duration::from_secs(8))
-                .read_timeout(Duration::from_secs(8))
+                .timeout(Duration::from_secs(total_secs))
+                .connect_timeout(Duration::from_secs(connect_secs))
+                .read_timeout(Duration::from_secs(read_secs))
                 .pool_max_idle_per_host(2)
                 .pool_idle_timeout(Duration::from_secs(20))
                 .redirect(reqwest::redirect::Policy::none())
