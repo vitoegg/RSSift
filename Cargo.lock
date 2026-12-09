@@ -1019,7 +1019,7 @@ dependencies = [
 
 [[package]]
 name = "rssift"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "encoding_rs",
  "fancy-regex",

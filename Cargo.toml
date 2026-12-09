@@ -1,6 +1,6 @@
 [package]
 name = "rssift"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "Lightweight, high-performance RSS monitor and Telegram Bot written in Rust"
