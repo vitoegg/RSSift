@@ -14,7 +14,8 @@ pub const RULE_PAGE_SIZE: usize = 8;
 
 const MAX_TITLE_UTF16: usize = 220;
 const MAX_TAG_CHARS: usize = 20;
-const MAX_TAGS: usize = 2;
+const MAX_SOURCE_TAGS: usize = 2;
+const MAX_CATEGORY_TAGS: usize = 1;
 const MAX_URL_BYTES: usize = 1024;
 const MAX_PANEL_UTF16: usize = 3900;
 
@@ -45,26 +46,36 @@ pub fn render_push_message(source_name: &str, item: &FeedItem) -> RenderedPush {
         html.push_str("</b>");
     }
 
-    let source_clean = truncate_utf16(clean_source_title(source_name), 48);
-    let mut tags = Vec::with_capacity(MAX_TAGS);
-    if let Some(tag) = format_hashtag(&source_clean) {
-        tags.push(tag);
-    }
-    for cat in &item.categories {
-        if tags.len() >= MAX_TAGS { break; }
-        if let Some(tag) = format_hashtag(cat)
+    let source_segments = split_tag_segments(source_name);
+    let mut tags: Vec<String> = Vec::with_capacity(MAX_SOURCE_TAGS + MAX_CATEGORY_TAGS);
+    for seg in &source_segments {
+        if tags.len() >= MAX_SOURCE_TAGS { break; }
+        if let Some(tag) = format_hashtag(seg)
             && !tags.iter().any(|t| t.eq_ignore_ascii_case(&tag))
         {
             tags.push(tag);
+        }
+    }
+    let mut cat_tags = 0usize;
+    'cats: for cat in &item.categories {
+        for seg in split_tag_segments(cat) {
+            if cat_tags >= MAX_CATEGORY_TAGS { break 'cats; }
+            if let Some(tag) = format_hashtag(seg)
+                && !tags.iter().any(|t| t.eq_ignore_ascii_case(&tag))
+            {
+                tags.push(tag);
+                cat_tags += 1;
+            }
         }
     }
 
     if !tags.is_empty() {
         html.push_str("\n\n");
         html.push_str(&tags.join("  "));
-    } else if !source_clean.is_empty() {
+    } else if let Some(first) = source_segments.first() {
+        let fallback = truncate_utf16(first, 48);
         html.push_str("\n\n");
-        push_escaped(&mut html, &source_clean, false);
+        push_escaped(&mut html, &fallback, false);
     }
 
     RenderedPush {
@@ -301,14 +312,41 @@ fn truncate_utf16(s: &str, max_units: usize) -> Cow<'_, str> {
     Cow::Borrowed(s)
 }
 
-fn clean_source_title(raw: &str) -> &str {
+fn split_tag_segments(raw: &str) -> Vec<&str> {
     let t = raw.trim();
-    [" - ", " | ", " — ", " – "]
-        .iter()
-        .filter_map(|sep| t.find(sep).map(|p| &t[..p]))
-        .filter(|h| !h.trim().is_empty())
-        .min_by_key(|h| h.len())
-        .map_or(t, str::trim)
+    if t.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(3);
+    let mut seg_start = 0usize;
+    let mut prev: Option<char> = None;
+    let mut iter = t.char_indices().peekable();
+    while let Some((idx, ch)) = iter.next() {
+        let next = iter.peek().map(|&(_, c)| c);
+        let is_sep = match ch {
+            '|' | '/' | '—' | '–' => true,
+            '-' => match (prev, next) {
+                (Some(p), Some(n)) => {
+                    (p.is_whitespace() && n.is_whitespace()) || !p.is_ascii() || !n.is_ascii()
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if is_sep {
+            let part = t[seg_start..idx].trim();
+            if !part.is_empty() {
+                out.push(part);
+            }
+            seg_start = idx + ch.len_utf8();
+        }
+        prev = Some(ch);
+    }
+    let tail = t[seg_start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
 }
 
 fn format_hashtag(raw: &str) -> Option<String> {
@@ -389,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn formats_hashtags_rejects_fullwidth_digits_and_picks_earliest_separator() {
+    fn formats_hashtags_rejects_fullwidth_digits_and_splits_tag_segments() {
         assert_eq!(format_hashtag("NodeSeek").as_deref(), Some("#NodeSeek"));
         assert_eq!(format_hashtag("trade").as_deref(), Some("#Trade"));
         assert_eq!(format_hashtag("photo-share").as_deref(), Some("#PhotoShare"));
@@ -398,17 +436,40 @@ mod tests {
         assert_eq!(format_hashtag("１２３４"), None);
         assert_eq!(format_hashtag("²³"), None);
         assert_eq!(format_hashtag("这是一段超过二十个字符的伪分类句子说明文本内容"), None);
-        assert_eq!(clean_source_title("V2EX | 创意社区 - 首页"), "V2EX");
+        assert_eq!(split_tag_segments("V2EX | 创意社区 - 首页"), vec!["V2EX", "创意社区", "首页"]);
+        assert_eq!(split_tag_segments("V2EX-最新主题"), vec!["V2EX", "最新主题"]);
+        assert_eq!(split_tag_segments("少数派-Tech"), vec!["少数派", "Tech"]);
+        assert_eq!(split_tag_segments("科技/数码"), vec!["科技", "数码"]);
+        assert_eq!(split_tag_segments("Wi-Fi Alliance"), vec!["Wi-Fi Alliance"]);
+        assert_eq!(split_tag_segments("rust-lang"), vec!["rust-lang"]);
     }
 
     #[test]
-    fn renders_push_with_fallback_title_and_strict_url_validation() {
+    fn renders_push_with_two_source_tags_one_category_and_strict_url_validation() {
         let r = render_push_message("NodeSeek - VPS 社区", &sample_item(vec!["trade", "photo-share", "vps"]));
         assert_eq!(
             r.html,
-            "<a href=\"https://example.com/post?a=1&amp;b=&quot;2&quot;\"><b>DMIT &lt;CN2&gt; &amp; 年付补货</b></a>\n\n#NodeSeek  #Trade"
+            "<a href=\"https://example.com/post?a=1&amp;b=&quot;2&quot;\"><b>DMIT &lt;CN2&gt; &amp; 年付补货</b></a>\n\n#NodeSeek  #VPS社区  #Trade"
         );
         assert!(!r.link_preview_options.is_disabled);
+
+        let rv = render_push_message("V2EX-最新主题", &sample_item(vec!["宽带症候群", "分享"]));
+        assert!(rv.html.ends_with("\n\n#V2EX  #最新主题  #宽带症候群"), "{}", rv.html);
+
+        let rc = render_push_message("V2EX", &sample_item(vec!["V2EX-宽带症候群"]));
+        assert!(rc.html.ends_with("\n\n#V2EX  #宽带症候群"), "{}", rc.html);
+
+        let rs = render_push_message("NodeSeek", &sample_item(vec!["科技/数码", "photo-share"]));
+        assert!(rs.html.ends_with("\n\n#NodeSeek  #科技"), "{}", rs.html);
+
+        let rn = render_push_message("NodeSeek", &sample_item(vec!["photo-share", "trade"]));
+        assert!(rn.html.ends_with("\n\n#NodeSeek  #PhotoShare"), "{}", rn.html);
+
+        let rw = render_push_message("Wi-Fi", &sample_item(vec!["tech", "news"]));
+        assert!(rw.html.ends_with("\n\n#WiFi  #Tech"), "{}", rw.html);
+
+        let rd = render_push_message("V2EX-宽带症候群", &sample_item(vec!["宽带症候群", "程序员"]));
+        assert!(rd.html.ends_with("\n\n#V2EX  #宽带症候群  #程序员"), "{}", rd.html);
 
         let bad = FeedItem { key: "2".into(), title: "   ".into(), link: "https://".into(), raw_body: String::new(), body_is_html: false, categories: vec![] };
         let rb = render_push_message("", &bad);
