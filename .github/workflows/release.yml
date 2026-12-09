@@ -1,0 +1,95 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Verify version
+        id: ver
+        run: |
+          VER="$(awk -F'"' '/^\[package\]/{p=1;next} /^\[/{p=0} p && /^version *=/{print $2; exit}' Cargo.toml)"
+          test "${GITHUB_REF_NAME}" = "v${VER}" || { echo "Tag ${GITHUB_REF_NAME} != Cargo.toml v${VER}"; exit 1; }
+          if [[ "$VER" == *-* ]]; then
+            echo "docker_tags=vitoegg/rssift:${VER}" >> "$GITHUB_OUTPUT"
+          else
+            echo "docker_tags=vitoegg/rssift:${VER},vitoegg/rssift:latest" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+
+      - name: Build static binaries
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz -o "$RUNNER_TEMP/zig.tar.xz"
+          echo "24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP" && rm "$RUNNER_TEMP/zig.tar.xz"
+          export PATH="$RUNNER_TEMP/zig-x86_64-linux-0.14.1:$PATH"
+
+          cargo zigbuild --release --locked --target x86_64-unknown-linux-musl
+          cargo zigbuild --release --locked --target aarch64-unknown-linux-musl
+
+          mkdir -p dist docker-ctx/linux/amd64 docker-ctx/linux/arm64
+          cp target/x86_64-unknown-linux-musl/release/rssift dist/rssift-linux-amd64
+          cp target/aarch64-unknown-linux-musl/release/rssift dist/rssift-linux-arm64
+          cp dist/rssift-linux-amd64 docker-ctx/linux/amd64/rssift
+          cp dist/rssift-linux-arm64 docker-ctx/linux/arm64/rssift
+          (cd dist && sha256sum rssift-linux-* > SHA256SUMS.txt)
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Push Docker image
+        uses: docker/build-push-action@v7
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: false
+        with:
+          context: ./docker-ctx
+          file: ./Dockerfile
+          target: prebuilt
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.ver.outputs.docker_tags }}
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: |
+            dist/rssift-linux-*
+            dist/SHA256SUMS.txt
+          generate_release_notes: true
+
+      - name: Clean old workflow runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs?per_page=100" \
+            --jq ".workflow_runs[] | select(.id != ${GITHUB_RUN_ID} and .status == \"completed\") | .id" \
+            | xargs -r -I{} gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/runs/{}"
